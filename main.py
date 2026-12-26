@@ -11,8 +11,9 @@ it fails loudly (exit 2) when no batch file is mounted instead of
 blocking on stdin.  Python 3.13, standard library only.
 
 Method.  Subsets are bitmasks over at most 40 elements.  Duplicates
-collapse, empty subsets drop out, and a subset contained in another
-is discarded (some minimum cover avoids it).  Elements are
+collapse, empty subsets drop out, a subset contained in another
+is discarded (some minimum cover avoids it), and a subset that is
+the whole universe answers 1 immediately.  Elements are
 renumbered by increasing frequency, so the least significant
 uncovered bit is always a rarest uncovered element -- the branching
 element.  A lower bound is the larger of the number of largest
@@ -85,6 +86,8 @@ def _parse(data):
 
 def _solve_one(U, sets0):
     """Exact minimum cover size of one instance, or -1."""
+    if U == 0:
+        return 0
     full = (1 << U) - 1
     union = 0
     for s in sets0:
@@ -93,6 +96,10 @@ def _solve_one(U, sets0):
         return -1
     sets = list({s for s in sets0 if s})
     sets.sort(key=int.bit_count, reverse=True)
+    if sets[0] == full:
+        # One subset is the whole universe: no renumbering, bounds,
+        # greedy or search can beat (or need to confirm) answer 1.
+        return 1
     if sets[0].bit_count() != sets[-1].bit_count():
         kept = []
         for s in sets:
@@ -127,8 +134,9 @@ def _solve_one(U, sets0):
     sets = renamed
     # Structures in one pass over the subsets.
     set_elems = []
+    # elem_sets[e] (subsets holding e) is the only element->subsets
+    # index: greedy score updates, beam and DFS branching all use it.
     elem_sets = [[] for _ in range(U)]
-    elem_idx = [[] for _ in range(U)]
     conflict = [0] * U
     pattern = [0] * U
     rfreq = [0] * U
@@ -142,7 +150,6 @@ def _solve_one(U, sets0):
             m ^= l
             els.append(e)
             elem_sets[e].append(i)
-            elem_idx[e].append(i)
             conflict[e] |= s
             pattern[e] |= field
             rfreq[e] += 1
@@ -185,7 +192,7 @@ def _solve_one(U, sets0):
                     covered[e] = True
                     left -= 1
                     we = w[e]
-                    for i in elem_idx[e]:
+                    for i in elem_sets[e]:
                         scores[i] -= we
         if c < ub:
             ub = c
@@ -194,14 +201,21 @@ def _solve_one(U, sets0):
     if lb >= ub:
         return ub
     # Chunk tables: mask chunk -> packed per-subset gain fields.
+    # Only chunks that can hold an element are built, and the last
+    # chunk only as wide as its remaining elements: bits at or above
+    # U are never set in R, so those chunk indices are always 0 and
+    # a one-entry zero table serves for every chunk past the end.
+    # (U <= 40, so at most five chunks.)  For U < 40 this skips
+    # building up to four 256-entry tables of big integers that the
+    # search could only ever index at 0.
     tables = []
-    for c in range(5):
+    for c in range((U + 7) // 8):
         tab = [0]
-        for b in range(8):
-            e = c * 8 + b
-            p = pattern[e] if e < U else 0
+        for b in range(min(8, U - 8 * c)):
+            p = pattern[8 * c + b]
             tab = tab + [x + p for x in tab]
         tables.append(tab)
+    tables.extend([[0]] * (5 - len(tables)))
     t0, t1, t2, t3, t4 = tables
     nsets = len(sets)
     # Beam search for a cover one smaller than the best known.
@@ -258,7 +272,12 @@ def _solve_one(U, sets0):
         slack = k * maxsize - pc
         rem = k
         deficit = 0
-        v = maxsize
+        # No gain exceeds pc (the uncovered count), so counting
+        # gains by value can start at pc instead of maxsize when
+        # pc is smaller -- near the leaves that skips most of the
+        # empty count() scans.  The skipped values have count 0,
+        # so the deficit arithmetic below is unchanged.
+        v = maxsize if maxsize < pc else pc
         sum_top = 0
         rem2 = k - 1
         while rem:
